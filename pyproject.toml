@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ds-tui"
+version = "0.1.0"
+description = "DeepSeek 网页版的终端客户端(Textual + Playwright)"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "playwright>=1.62.0",
+    "rich>=15.0.0",
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+ds-tui = "ds_tui.app:main"
+ds-tui-login = "ds_tui.login:main"
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+extraPaths = ["src"]
