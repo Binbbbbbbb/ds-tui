@@ -25,11 +25,32 @@ from .config import (
     INPUT_SELECTORS,
     INPUT_TIMEOUT_MS,
     POLL_INTERVAL_MS,
-    STABLE_ROUNDS,
+    THINK_SELECTOR,
     USER_AGENT,
 )
 
 ANSWER_TIMEOUT = 120.0  # 思考 + 流式输出的最长等待(秒)
+
+# 完成判定:文本连续 STABLE_ROUNDS 轮(~4s)无变化,判定流式输出结束。
+# 注:页面上发送按钮的生成状态在无头模式下不可靠(生成结束后仍停留在
+# 禁用态),因此不以其作为完成信号,只依赖文本稳定性。
+STABLE_ROUNDS = 20
+
+INCOMPLETE_NOTE = "\n\n> ⚠️ 生成似乎中断,以上内容可能不完整"
+
+# 发送确认:按 Enter 后输入框会立即清空;若迟迟不清空,说明发送被页面
+# 忽略(例如上一轮仍在生成)。周期重试 Enter,直到成功或超时报错。
+SEND_TIMEOUT = 30.0  # 秒
+SEND_RETRY_MS = 1000
+
+# 提取回答文本时剔除思考过程(克隆节点后移除思考容器再取 innerText)
+EXTRACT_JS = (
+    "els => els.map(e => {"
+    "  const c = e.cloneNode(true);"
+    f'  c.querySelectorAll("{THINK_SELECTOR}").forEach(n => n.remove());'
+    "  return c.innerText;"
+    "})"
+)
 
 T = TypeVar("T")
 
@@ -171,17 +192,30 @@ class DeepSeekClient:
         )
 
     def _assistant_texts(self) -> list[str]:
-        """返回页面上所有助手回答块的文本(按出现顺序)。"""
+        """返回页面上所有助手回答块的文本(按出现顺序,剔除思考过程)。
+
+        提取脚本失效(页面改版)时,退化为不剔除思考的原始提取,避免静默超时。
+        """
         assert self._page is not None, "先调用 start() 再读取回答"
+        errors = 0
         for selector in ASSISTANT_SELECTORS:
             try:
-                blocks = self._page.eval_on_selector_all(
-                    selector, "els => els.map(e => e.innerText)"
-                )
+                blocks = self._page.eval_on_selector_all(selector, EXTRACT_JS)
             except PlaywrightError:
+                errors += 1
                 continue
             if blocks:
                 return blocks
+        if errors == len(ASSISTANT_SELECTORS):
+            for selector in ASSISTANT_SELECTORS:
+                try:
+                    blocks = self._page.eval_on_selector_all(
+                        selector, "els => els.map(e => e.innerText)"
+                    )
+                except PlaywrightError:
+                    continue
+                if blocks:
+                    return blocks
         return []
 
     # -- 提问 -------------------------------------------------------------
@@ -191,19 +225,24 @@ class DeepSeekClient:
         question: str,
         timeout: float = ANSWER_TIMEOUT,
         on_progress: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
         """发送问题,阻塞等待完整回答并返回纯文本。
 
-        on_progress 在回答文本增长时被调用(位于浏览器线程内),用于流式展示。
+        on_progress 在回答文本增长时被调用(位于浏览器线程内),用于流式展示;
+        cancel_event 置位后会在下个轮询周期提前返回已有内容。
         """
         self.ensure_started()
-        return self._run(self._ask_impl, question, timeout, on_progress)
+        return self._run(
+            self._ask_impl, question, timeout, on_progress, cancel_event
+        )
 
     def _ask_impl(
         self,
         question: str,
         timeout: float,
         on_progress: Callable[[str], None] | None,
+        cancel_event: threading.Event | None,
     ) -> str:
         assert self._page is not None, "先调用 start() 再 ask()"
         # 记录发送前的回答数,只收集本轮新增的回答,
@@ -211,7 +250,30 @@ class DeepSeekClient:
         start_index = len(self._assistant_texts())
         self._page.fill(self._input_selector, question)
         self._page.press(self._input_selector, "Enter")
-        return self._collect_answer(question, start_index, timeout, on_progress)
+        self._confirm_sent()
+        return self._collect_answer(
+            question, start_index, timeout, on_progress, cancel_event
+        )
+
+    def _confirm_sent(self) -> None:
+        """确认消息真正发出:发送成功后输入框会立即清空。
+
+        若输入框迟迟不清空,说明 Enter 被页面忽略(例如上一轮仍在生成),
+        周期重试 Enter,直到发送成功或超时报错。
+        """
+        assert self._page is not None, "先调用 start() 再确认发送"
+        deadline = time.monotonic() + SEND_TIMEOUT
+        while time.monotonic() < deadline:
+            value = (
+                self._page.locator(self._input_selector).first.input_value().strip()
+            )
+            if not value:
+                return
+            self._page.press(self._input_selector, "Enter")
+            self._page.wait_for_timeout(SEND_RETRY_MS)
+        raise RuntimeError(
+            "消息未能发送:页面可能仍在生成上一轮回答,请稍后重试。"
+        )
 
     def _collect_answer(
         self,
@@ -219,6 +281,7 @@ class DeepSeekClient:
         start_index: int,
         timeout: float,
         on_progress: Callable[[str], None] | None,
+        cancel_event: threading.Event | None,
     ) -> str:
         """轮询本轮新增的助手块,直到文本连续若干轮不再变化(流式结束)。"""
         assert self._page is not None, "先调用 start() 再收集回答"
@@ -227,10 +290,12 @@ class DeepSeekClient:
         stable_rounds = 0
 
         while time.monotonic() < deadline:
-            if self._stop_requested:
+            if self._stop_requested or (
+                cancel_event is not None and cancel_event.is_set()
+            ):
                 return last_text
             blocks = self._assistant_texts()[start_index:]
-            # 过滤空块,以及兜底选择器下用户消息的回声
+            # 过滤空块(含被剔除思考过程后为空的块),以及兜底选择器下用户消息的回声
             fresh = [b.strip() for b in blocks if b.strip() and b.strip() != question]
             current = fresh[-1] if fresh else ""
 
@@ -244,9 +309,11 @@ class DeepSeekClient:
                     if on_progress is not None:
                         on_progress(current)
                 last_text = current
+            else:
+                stable_rounds = 0
 
             self._page.wait_for_timeout(POLL_INTERVAL_MS)
 
         if last_text:
-            return last_text  # 超时前已有部分内容,先返回
-        return "（超时:未收到回答,请检查网络,或重新运行 `uv run ds-tui-login` 登录）"
+            return last_text + INCOMPLETE_NOTE  # 超时前已有部分内容,先返回
+        return "（超时:未收到回答,请稍后重试;若持续出现,请检查网络或重新运行 `uv run ds-tui-login` 登录）"

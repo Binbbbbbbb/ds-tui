@@ -50,6 +50,10 @@ USER_AGENT = (
 
 # 等待输入框出现的总超时(毫秒),会平均分配给每个候选选择器
 INPUT_TIMEOUT_MS = 30_000
-# 回答收集:轮询间隔与判定"生成结束"所需的连续无变化轮数
+
+# 思考过程容器:深度思考模式下嵌在助手消息里(如 ds-think-content),
+# 提取回答文本时剔除
+THINK_SELECTOR = "[class*='ds-think']"
+
+# 回答收集的轮询间隔(毫秒)
 POLL_INTERVAL_MS = 200
-STABLE_ROUNDS = 6  # 6 × 200ms ≈ 1.2s 无变化即认为流式输出结束
